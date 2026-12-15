@@ -1,5 +1,15 @@
-# Added by the owner of this fork. It pulls the newest version from the
-# original project once a day. It uses no outside actions and no stored keys.
+# Added at the owner's request. GitHub has no built-in auto-update for forks.
+# Every day this brings the original project's newest files into this copy.
+#
+# Normal route: it asks GitHub to merge the original's main into this copy's main.
+#
+# Safety net: GitHub does not let an automatic job add or change files in
+# .github/workflows. When the original adds or changes one of those files, the
+# normal route is refused. The job then brings in everything else itself and
+# leaves the files in .github/workflows exactly as they are in this copy.
+#
+# It uses no outside actions and no stored keys, and it runs no code from the
+# original project. It can also be run by hand from the Actions tab.
 name: Auto-sync fork with the original
 
 on:
@@ -10,11 +20,99 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: auto-sync-fork
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - name: Pull the newest version from the original repo
+      - name: Bring in the original's newest files
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api --method POST "repos/${{ github.repository }}/merge-upstream" -f branch=main
+          REPO: ${{ github.repository }}
+          BRANCH: main
+        run: |
+          set -euo pipefail
+
+          # Normal route. A reply that is cut short is tried again, up to 3 times.
+          tries=0
+          while :; do
+            tries=$((tries + 1))
+            if out=$(gh api --method POST "repos/$REPO/merge-upstream" -f branch="$BRANCH" 2>&1); then
+              echo "$out"
+              echo "Result: updated by the normal route."
+              exit 0
+            fi
+            echo "$out"
+            if grep -qiE 'workflow|conflict|HTTP 409|HTTP 422' <<<"$out"; then
+              echo "The normal route was refused. The safety net takes over."
+              break
+            fi
+            if [ "$tries" -ge 3 ]; then
+              echo "The normal route gave no proper answer in 3 tries. The safety net takes over."
+              break
+            fi
+            sleep 20
+          done
+
+          UPSTREAM=$(gh api "repos/$REPO" --jq '.parent.full_name // empty')
+          if [ -z "$UPSTREAM" ]; then
+            echo "::error::This repository is no longer a fork, so there is nothing to update from."
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          cd "$work"
+          git init -q .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ORIGIN="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          git fetch -q --no-tags "$ORIGIN" "+refs/heads/${BRANCH}:refs/sync/ours"
+          git fetch -q --no-tags "https://github.com/${UPSTREAM}.git" "+refs/heads/${BRANCH}:refs/sync/theirs"
+          OURS=$(git rev-parse refs/sync/ours)
+          THEIRS=$(git rev-parse refs/sync/theirs)
+          echo "This copy is at ${OURS:0:12}. The original is at ${THEIRS:0:12}."
+
+          if git merge-base --is-ancestor "$THEIRS" "$OURS"; then
+            echo "Result: this copy already has everything from the original."
+            exit 0
+          fi
+
+          # The new set of files: everything from the original, except that
+          # .github/workflows stays exactly as it is in this copy.
+          export GIT_INDEX_FILE="$work/.git/sync-index"
+          git read-tree "$THEIRS"
+          git ls-files -z -- .github/workflows | git update-index -z --force-remove --stdin
+          if git rev-parse -q --verify "$OURS:.github/workflows" >/dev/null; then
+            git read-tree --prefix=.github/workflows/ "$OURS:.github/workflows"
+          fi
+          TREE=$(git write-tree)
+          SAME=no
+          if [ "$TREE" = "$(git rev-parse "$OURS^{tree}")" ]; then
+            SAME=yes
+          fi
+          MSG=$(printf 'Sync with %s at %s\n\nFiles in .github/workflows are left as they are in this copy.' "$UPSTREAM" "${THEIRS:0:12}")
+
+          # First choice: a merge, which keeps the original's history.
+          NEW=$(git commit-tree "$TREE" -p "$OURS" -p "$THEIRS" -m "$MSG")
+          if out=$(git push -q "$ORIGIN" "$NEW:refs/heads/$BRANCH" 2>&1); then
+            echo "Result: updated by the safety net (merge) to ${NEW:0:12}."
+            exit 0
+          fi
+          echo "$out"
+          if ! grep -qi 'workflow' <<<"$out"; then
+            echo "::error::The update could not be saved, for a reason this job does not handle."
+            exit 1
+          fi
+          if [ "$SAME" = yes ]; then
+            echo "Result: the original changed only files in .github/workflows. Nothing to bring in."
+            exit 0
+          fi
+
+          # Second choice: the same files as one plain commit, without the original's history.
+          NEW=$(git commit-tree "$TREE" -p "$OURS" -m "$MSG")
+          git push -q "$ORIGIN" "$NEW:refs/heads/$BRANCH"
+          echo "Result: updated by the safety net (snapshot) to ${NEW:0:12}."
